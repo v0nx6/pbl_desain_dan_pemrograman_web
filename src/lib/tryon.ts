@@ -33,6 +33,11 @@ const MAX_RESULT_BYTES = 20 * 1024 * 1024;
 const NUM_TIMESTEPS = 30;
 const GUIDANCE_SCALE = 1.5;
 const SEED = 42;
+// The public FASHN Space caps its Gradio queue at 30 jobs and answers 503
+// "Queue is full" while it is saturated. A short retry loop rides out that
+// burst without letting the request exceed the route budget.
+const QUEUE_RETRY_ATTEMPTS = 4;
+const QUEUE_RETRY_DELAY_MS = 5_000;
 
 const categoryByValue: Record<string, FashnCategory> = {
   upper_body: "tops",
@@ -69,6 +74,27 @@ function timeoutMs(): number {
 function authHeaders(): Record<string, string> {
   const token = process.env.HF_TOKEN?.trim();
   return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error("aborted"));
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+
+    function onAbort(): void {
+      clearTimeout(timer);
+      reject(new Error("aborted"));
+    }
+
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function normaliseMime(value: string): string {
@@ -230,37 +256,70 @@ export async function runTryOn(input: {
       ],
     };
 
-    let post: Response;
-    try {
-      post = await fetch(`${base}/gradio_api/call/try_on`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          ...authHeaders(),
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-        cache: "no-store",
-      });
-    } catch (error) {
-      if (timedOut) {
+    let post: Response | null = null;
+    let queueFull = false;
+
+    for (let attempt = 1; attempt <= QUEUE_RETRY_ATTEMPTS; attempt += 1) {
+      try {
+        post = await fetch(`${base}/gradio_api/call/try_on`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            ...authHeaders(),
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+          cache: "no-store",
+        });
+      } catch (error) {
+        if (timedOut) {
+          throw new TryOnProviderError(
+            "timeout",
+            "Permintaan ke FASHN melewati batas waktu.",
+          );
+        }
         throw new TryOnProviderError(
-          "timeout",
-          "Permintaan ke FASHN melewati batas waktu.",
+          "unavailable",
+          error instanceof Error ? error.message : "Jaringan ke FASHN gagal.",
         );
       }
-      throw new TryOnProviderError(
-        "unavailable",
-        error instanceof Error ? error.message : "Jaringan ke FASHN gagal.",
-      );
+
+      if (post.ok) break;
+
+      const failureBody = await readFailureBody(post);
+      console.error(`[try-on] FASHN POST ${post.status}: ${failureBody}`);
+      queueFull =
+        post.status === 503 && /queue is full/i.test(failureBody);
+
+      const retryable = queueFull || post.status === 429;
+      if (retryable && attempt < QUEUE_RETRY_ATTEMPTS) {
+        try {
+          await sleep(QUEUE_RETRY_DELAY_MS, controller.signal);
+        } catch {
+          throw new TryOnProviderError(
+            "timeout",
+            "Permintaan ke FASHN melewati batas waktu.",
+          );
+        }
+        continue;
+      }
+
+      if (queueFull) {
+        throw new TryOnProviderError(
+          "rate-limit",
+          "Antrean FASHN sedang penuh.",
+        );
+      }
+
+      throw failureForStatus(post.status);
     }
 
-    if (!post.ok) {
-      console.error(
-        `[try-on] FASHN POST ${post.status}: ${await readFailureBody(post)}`,
+    if (!post || !post.ok) {
+      throw new TryOnProviderError(
+        "rate-limit",
+        "Antrean FASHN sedang penuh.",
       );
-      throw failureForStatus(post.status);
     }
 
     const queued = (await post.json().catch(() => null)) as {
