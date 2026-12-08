@@ -43,7 +43,15 @@ export function TryOnStudio({
   const [status, setStatus] = useState<Status>("idle");
   const [error, setError] = useState<string | null>(null);
   const [job, setJob] = useState<TryOnJob | null>(null);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraBusy, setCameraBusy] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [facingMode, setFacingMode] = useState<"environment" | "user">(
+    "environment",
+  );
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const selectionRef = useRef<HTMLFieldSetElement>(null);
   const busyRef = useRef(false);
   const selectedGarment = garments.find((item) => item.slug === garment);
@@ -53,6 +61,127 @@ export function TryOnStudio({
       if (preview) URL.revokeObjectURL(preview);
     };
   }, [preview]);
+
+  useEffect(() => {
+    if (!cameraOpen) return;
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = previous;
+    };
+  }, [cameraOpen]);
+
+  useEffect(() => {
+    if (!cameraOpen) return;
+
+    let cancelled = false;
+    const video = videoRef.current;
+
+    async function startCamera() {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setCameraError(
+          "Browser ini tidak bisa membuka kamera langsung. Pakai tombol Pilih foto.",
+        );
+        return;
+      }
+
+      setCameraBusy(true);
+      setCameraError(null);
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: 1280 },
+            height: { ideal: 1920 },
+          },
+          audio: false,
+        });
+
+        if (cancelled) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+
+        streamRef.current = stream;
+        if (video) {
+          video.srcObject = stream;
+          await video.play().catch(() => undefined);
+        }
+      } catch (cause) {
+        if (cancelled) return;
+        const name = cause instanceof DOMException ? cause.name : "";
+        if (name === "NotAllowedError" || name === "SecurityError") {
+          setCameraError(
+            "Izin kamera ditolak. Izinkan akses kamera di browser, lalu coba lagi.",
+          );
+        } else if (name === "NotFoundError" || name === "OverconstrainedError") {
+          setCameraError(
+            "Kamera tidak ditemukan di perangkat ini. Pakai tombol Pilih foto.",
+          );
+        } else if (name === "NotReadableError") {
+          setCameraError(
+            "Kamera sedang dipakai aplikasi lain. Tutup aplikasi itu lalu coba lagi.",
+          );
+        } else {
+          setCameraError(
+            "Kamera tidak bisa dibuka. Pakai tombol Pilih foto sebagai gantinya.",
+          );
+        }
+      } finally {
+        if (!cancelled) setCameraBusy(false);
+      }
+    }
+
+    startCamera();
+
+    return () => {
+      cancelled = true;
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+      if (video) video.srcObject = null;
+    };
+  }, [cameraOpen, facingMode]);
+
+  function closeCamera() {
+    setCameraOpen(false);
+    setCameraBusy(false);
+    setCameraError(null);
+  }
+
+  function capturePhoto() {
+    const video = videoRef.current;
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+      setCameraError("Kamera belum siap. Tunggu sebentar lalu coba lagi.");
+      return;
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const context = canvas.getContext("2d");
+    if (!context) {
+      setCameraError("Gagal mengambil foto. Pakai tombol Pilih foto.");
+      return;
+    }
+
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) {
+          setCameraError("Gagal mengambil foto. Pakai tombol Pilih foto.");
+          return;
+        }
+        const file = new File([blob], `kamera-${Date.now()}.jpg`, {
+          type: "image/jpeg",
+        });
+        acceptFile(file);
+        closeCamera();
+      },
+      "image/jpeg",
+      0.9,
+    );
+  }
 
   function resetResult() {
     setJob(null);
@@ -210,19 +339,13 @@ export function TryOnStudio({
             >
               {photo ? "Ganti foto" : "Pilih foto"}
             </button>
-            <label className="inline-flex min-h-13 cursor-pointer items-center justify-center rounded-full border border-line bg-ivory-50 px-6 text-sm font-medium transition-colors hover:border-espresso-700 focus-within:outline-2 focus-within:outline-clay-500 focus-within:outline-offset-2">
+            <button
+              type="button"
+              onClick={() => setCameraOpen(true)}
+              className="inline-flex min-h-13 items-center justify-center rounded-full border border-line bg-ivory-50 px-6 text-sm font-medium transition-colors hover:border-espresso-700"
+            >
               Ambil foto
-              <input
-                type="file"
-                accept="image/jpeg,image/jpg,image/png,image/webp"
-                capture="environment"
-                className="sr-only"
-                onChange={(event) => {
-                  acceptFile(event.target.files?.[0]);
-                  event.target.value = "";
-                }}
-              />
-            </label>
+            </button>
             <button
               type="button"
               onClick={removePhoto}
@@ -402,6 +525,93 @@ export function TryOnStudio({
           </p>
         </div>
       </div>
+
+      {cameraOpen ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Ambil foto dengan kamera"
+          className="fixed inset-0 z-50 flex flex-col bg-espresso-900/95 px-4 pt-4 pb-6 backdrop-blur-sm sm:px-6"
+        >
+          <div className="mx-auto flex w-full max-w-md flex-1 flex-col">
+            <div className="flex items-center justify-between text-ivory-50">
+              <p className="font-medium">Ambil foto</p>
+              <button
+                type="button"
+                onClick={closeCamera}
+                className="inline-flex min-h-11 items-center rounded-full border border-ivory-50/30 px-4 text-sm"
+              >
+                Tutup
+              </button>
+            </div>
+
+            <div className="relative mt-4 flex-1 overflow-hidden rounded-2xl bg-black">
+              <video
+                ref={videoRef}
+                playsInline
+                autoPlay
+                muted
+                aria-label="Pratinjau kamera"
+                className="size-full object-cover"
+              />
+              {cameraBusy ? (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/60 px-6 text-center text-ivory-50">
+                  <span
+                    aria-hidden="true"
+                    className="size-8 animate-spin rounded-full border-2 border-ivory-50/30 border-t-ivory-50"
+                  />
+                  <p className="text-sm">Membuka kamera...</p>
+                </div>
+              ) : null}
+              {cameraError ? (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-espresso-900/90 px-6 text-center text-ivory-50">
+                  <p className="text-sm leading-relaxed">{cameraError}</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      fileInputRef.current?.click();
+                      closeCamera();
+                    }}
+                    className="inline-flex min-h-11 items-center justify-center rounded-full bg-ivory-50 px-5 text-sm font-medium text-espresso-900"
+                  >
+                    Pilih dari galeri
+                  </button>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={capturePhoto}
+                disabled={cameraBusy || Boolean(cameraError)}
+                className="col-span-2 inline-flex min-h-13 items-center justify-center rounded-full bg-ivory-50 px-6 text-sm font-medium text-espresso-900 transition-colors hover:bg-ivory-100 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Jepret foto
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setFacingMode((mode) =>
+                    mode === "environment" ? "user" : "environment",
+                  )
+                }
+                disabled={cameraBusy || Boolean(cameraError)}
+                className="inline-flex min-h-11 items-center justify-center rounded-full border border-ivory-50/30 px-4 text-sm text-ivory-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {facingMode === "environment" ? "Kamera depan" : "Kamera belakang"}
+              </button>
+              <button
+                type="button"
+                onClick={closeCamera}
+                className="inline-flex min-h-11 items-center justify-center rounded-full border border-ivory-50/30 px-4 text-sm text-ivory-50"
+              >
+                Batal
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
